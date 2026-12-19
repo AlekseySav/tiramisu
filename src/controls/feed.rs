@@ -5,10 +5,10 @@ use std::{
 };
 
 use super::{ControlFactory, ControlImpl};
-use crate::{event::Event, logger::Message};
+use crate::logger::Message;
 
 #[linkme::distributed_slice(super::CONTROLS)]
-static MESSAGES: ControlFactory = ControlFactory::of::<Messages>("messages");
+static FEED: ControlFactory = ControlFactory::of::<Feed>("feed");
 
 #[derive(Debug, Deserialize)]
 pub struct Config {
@@ -17,13 +17,22 @@ pub struct Config {
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Messages {
+pub struct Feed {
     ttl: Duration,
     messages: VecDeque<Message>,
 }
 
-impl ControlImpl for Messages {
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Input {
+    Message { message: Message },
+    Tick,
+}
+
+impl ControlImpl for Feed {
     type Config = Config;
+    type Input = Input;
+    type Output = serde_json::Value;
 
     fn new(config: Config) -> Self {
         Self {
@@ -32,13 +41,14 @@ impl ControlImpl for Messages {
         }
     }
 
-    fn update(&mut self, event: Event) {
-        if let Event::Message(message) = event {
+    fn update(&mut self, input: Input) -> Option<Self::Output> {
+        if let Input::Message { message } = input {
             self.messages.push_back(message);
         }
         let now = Instant::now();
         self.messages
             .retain(|message| now.saturating_duration_since(message.time) < self.ttl);
+        None
     }
 }
 
@@ -56,15 +66,21 @@ mod tests {
 
     #[test]
     fn retains_fifo_order_and_expires_messages_on_other_events() {
-        let mut messages = Messages::new(Config { ttl: 5 });
+        let mut messages = Feed::new(Config { ttl: 5 });
         let now = Instant::now();
-        messages.update(Event::Message(message("first", now)));
-        messages.update(Event::Message(message("second", now)));
+        messages.update(Input::Message {
+            message: message("first", now),
+        });
+        messages.update(Input::Message {
+            message: message("second", now),
+        });
         messages.messages[0].time = now - Duration::from_secs(5);
-        messages.update(Event::Message(message("third", now)));
+        messages.update(Input::Message {
+            message: message("third", now),
+        });
         messages.messages[0].time = now - Duration::from_secs(5);
 
-        messages.update(Event::None);
+        messages.update(Input::Tick);
 
         assert_eq!(messages.messages.len(), 1);
         assert_eq!(messages.messages[0].text, "third");

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{ControlFactory, ControlImpl};
-use crate::event::{Cursor, Event, EventQueue};
+use crate::event::Cursor;
 
 #[linkme::distributed_slice(super::CONTROLS)]
 static PICKER: ControlFactory = ControlFactory::of::<Prompt>("prompt");
@@ -18,8 +18,26 @@ pub struct Config {
     default: String,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Input {
+    Insert { text: String },
+    Move { cursor: Cursor },
+    Erase { cursor: Cursor },
+    Submit,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Output {
+    Updated { text: String },
+    Submitted { text: String },
+}
+
 impl ControlImpl for Prompt {
     type Config = Config;
+    type Input = Input;
+    type Output = Output;
 
     fn new(config: Self::Config) -> Self {
         Self {
@@ -28,34 +46,40 @@ impl ControlImpl for Prompt {
         }
     }
 
-    fn update(&mut self, event: Event) {
-        match event {
-            Event::Insert(text) => {
+    fn update(&mut self, input: Input) -> Option<Output> {
+        match input {
+            Input::Insert { text } => {
                 if text.is_empty() {
-                    return;
+                    return None;
                 }
                 let offset = self.byte_offset(self.cursor);
                 self.text.insert_str(offset, &text);
                 self.set_cursor_at_byte(offset + text.len());
             }
-            Event::MoveCursor(cursor) => {
+            Input::Move { cursor } => {
                 self.cursor = self.cursor(cursor);
-                return;
+                return None;
             }
-            Event::Erase(cursor) => {
+            Input::Erase { cursor } => {
                 let cursor = self.cursor(cursor);
                 let (a, b) = (cursor.min(self.cursor), cursor.max(self.cursor));
                 let start = self.byte_offset(a);
                 let end = self.byte_offset(b);
                 if start == end {
-                    return;
+                    return None;
                 }
                 self.text.replace_range(start..end, "");
                 self.set_cursor_at_byte(start);
             }
-            _ => return,
+            Input::Submit => {
+                return Some(Output::Submitted {
+                    text: self.text.clone(),
+                });
+            }
         }
-        EventQueue::global().submit(Event::Prompt(self.text.clone()));
+        Some(Output::Updated {
+            text: self.text.clone(),
+        })
     }
 }
 
@@ -97,13 +121,19 @@ mod tests {
         let mut prompt = Prompt::new(Config {
             default: String::new(),
         });
-        prompt.update(Event::MoveCursor(Cursor::Relative(1)));
-        prompt.update(Event::Erase(Cursor::Relative(-1)));
+        prompt.update(Input::Move {
+            cursor: Cursor::Relative(1),
+        });
+        prompt.update(Input::Erase {
+            cursor: Cursor::Relative(-1),
+        });
         assert_eq!(prompt.cursor, 0);
 
-        prompt.update(Event::Insert("👩‍💻".into()));
+        prompt.update(Input::Insert {
+            text: "👩‍💻".into(),
+        });
         assert_eq!(prompt.cursor, 1);
-        prompt.update(Event::Insert("!".into()));
+        prompt.update(Input::Insert { text: "!".into() });
         assert_eq!(prompt.text, "👩‍💻!");
         assert_eq!(prompt.cursor, 2);
     }
@@ -113,8 +143,12 @@ mod tests {
         let mut prompt = Prompt::new(Config {
             default: "ex".into(),
         });
-        prompt.update(Event::MoveCursor(Cursor::Absolute(1)));
-        prompt.update(Event::Insert("\u{301}".into()));
+        prompt.update(Input::Move {
+            cursor: Cursor::Absolute(1),
+        });
+        prompt.update(Input::Insert {
+            text: "\u{301}".into(),
+        });
         assert_eq!(prompt.text, "e\u{301}x");
         assert_eq!(prompt.cursor, 1);
     }
@@ -124,17 +158,29 @@ mod tests {
         let mut prompt = Prompt::new(Config {
             default: "e\u{301}👩‍💻x".into(),
         });
-        prompt.update(Event::MoveCursor(Cursor::Absolute(-1)));
+        prompt.update(Input::Move {
+            cursor: Cursor::Absolute(-1),
+        });
         assert_eq!(prompt.cursor, 3);
-        prompt.update(Event::MoveCursor(Cursor::Absolute(-2)));
+        prompt.update(Input::Move {
+            cursor: Cursor::Absolute(-2),
+        });
         assert_eq!(prompt.cursor, 2);
-        prompt.update(Event::MoveCursor(Cursor::Absolute(isize::MIN)));
+        prompt.update(Input::Move {
+            cursor: Cursor::Absolute(isize::MIN),
+        });
         assert_eq!(prompt.cursor, 0);
-        prompt.update(Event::MoveCursor(Cursor::Absolute(isize::MAX)));
+        prompt.update(Input::Move {
+            cursor: Cursor::Absolute(isize::MAX),
+        });
         assert_eq!(prompt.cursor, 3);
-        prompt.update(Event::MoveCursor(Cursor::Relative(-1)));
+        prompt.update(Input::Move {
+            cursor: Cursor::Relative(-1),
+        });
         assert_eq!(prompt.cursor, 2);
-        prompt.update(Event::MoveCursor(Cursor::Relative(isize::MIN)));
+        prompt.update(Input::Move {
+            cursor: Cursor::Relative(isize::MIN),
+        });
         assert_eq!(prompt.cursor, 0);
     }
 
@@ -143,16 +189,24 @@ mod tests {
         let mut prompt = Prompt::new(Config {
             default: "ae\u{301}👩‍💻b".into(),
         });
-        prompt.update(Event::MoveCursor(Cursor::Absolute(2)));
-        prompt.update(Event::Erase(Cursor::Relative(-1)));
+        prompt.update(Input::Move {
+            cursor: Cursor::Absolute(2),
+        });
+        prompt.update(Input::Erase {
+            cursor: Cursor::Relative(-1),
+        });
         assert_eq!(prompt.text, "a👩‍💻b");
         assert_eq!(prompt.cursor, 1);
 
-        prompt.update(Event::Erase(Cursor::Absolute(3)));
+        prompt.update(Input::Erase {
+            cursor: Cursor::Absolute(3),
+        });
         assert_eq!(prompt.text, "a");
         assert_eq!(prompt.cursor, 1);
 
-        prompt.update(Event::Erase(Cursor::Relative(-1)));
+        prompt.update(Input::Erase {
+            cursor: Cursor::Relative(-1),
+        });
         assert!(prompt.text.is_empty());
         assert_eq!(prompt.cursor, 0);
     }

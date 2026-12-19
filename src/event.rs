@@ -1,13 +1,17 @@
 use std::sync::{
-    mpsc::{self, Receiver, SyncSender, TrySendError},
+    mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     LazyLock, Mutex,
 };
 
-use crossterm::event::{Event as TerminalEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crokey::KeyCombination;
+use crossterm::event::{KeyEvent, KeyEventKind};
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::logger;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Cursor {
     /// Move by a signed number of graphemes in the prompt or rows in the picker.
     Relative(isize),
@@ -16,36 +20,35 @@ pub enum Cursor {
     Absolute(isize),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Action {
     Open,
     Kill,
     New,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    Insert(String),
-    Prompt(String),
-    Sessions(Vec<String>),
-    MoveCursor(Cursor),
-    Erase(Cursor),
-    MoveSelection(Cursor),
-    /// Apply an operation to the current picker selection.
-    Select(Action),
-    /// Apply an operation to a named tmux session.
+    Key {
+        key: KeyCombination,
+    },
+    Sessions {
+        items: Vec<String>,
+    },
+    Message {
+        message: logger::Message,
+    },
+    /// Route an output emitted by a named control instance.
+    Control {
+        source: String,
+        value: Value,
+    },
     Action {
         op: Action,
         name: String,
     },
-    ToggleHelp,
-    Quit,
-    Resize {
-        columns: u16,
-        rows: u16,
-    },
-    Message(logger::Message),
-    None,
 }
 
 static QUEUE: LazyLock<EventQueue> = LazyLock::new(|| EventQueue::new(128));
@@ -86,60 +89,29 @@ impl EventQueue {
             .recv()
             .expect("event queue sender disconnected")
     }
-}
 
-impl From<TerminalEvent> for Event {
-    fn from(event: TerminalEvent) -> Self {
-        match event {
-            TerminalEvent::Key(key) => key.into(),
-            TerminalEvent::Paste(text) => Self::Insert(text),
-            TerminalEvent::Resize(columns, rows) => Self::Resize { columns, rows },
-            _ => Self::None,
+    /// Take a pending event without waiting.
+    pub fn try_poll(&self) -> Option<Event> {
+        match self
+            .receiver
+            .lock()
+            .expect("event queue receiver mutex poisoned")
+            .try_recv()
+        {
+            Ok(event) => Some(event),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => panic!("event queue sender disconnected"),
         }
     }
 }
 
-impl From<KeyEvent> for Event {
-    fn from(key: KeyEvent) -> Self {
-        use KeyCode::*;
-        use KeyModifiers as Mod;
+impl TryFrom<KeyEvent> for Event {
+    type Error = KeyEvent;
 
-        match (key.kind, key.code, key.modifiers) {
-            (KeyEventKind::Release, _, _) => Self::None,
-            (KeyEventKind::Press, Esc, Mod::NONE | Mod::SHIFT) => Self::Quit,
-            (KeyEventKind::Press, Enter, Mod::NONE) => Self::Select(Action::Open),
-            (KeyEventKind::Press, Char('c'), Mod::CONTROL) => Self::Quit,
-            (KeyEventKind::Press, Char('x'), Mod::CONTROL) => Self::Select(Action::Kill),
-            (KeyEventKind::Press, Char('7' | '?'), Mod::CONTROL) => Self::ToggleHelp,
-
-            (_, Up, Mod::NONE) | (_, Char('p'), Mod::CONTROL) => {
-                Self::MoveSelection(Cursor::Relative(-1))
-            }
-            (_, Down, Mod::NONE) | (_, Char('n'), Mod::CONTROL) => {
-                Self::MoveSelection(Cursor::Relative(1))
-            }
-            (_, Left, Mod::NONE) | (_, Char('b'), Mod::CONTROL) => {
-                Self::MoveCursor(Cursor::Relative(-1))
-            }
-            (_, Right, Mod::NONE) | (_, Char('f'), Mod::CONTROL) => {
-                Self::MoveCursor(Cursor::Relative(1))
-            }
-            (_, Home, Mod::NONE) | (_, Char('a'), Mod::CONTROL) => {
-                Self::MoveCursor(Cursor::Absolute(0))
-            }
-            (_, End, Mod::NONE) | (_, Char('e'), Mod::CONTROL) => {
-                Self::MoveCursor(Cursor::Absolute(-1))
-            }
-            (_, Backspace, Mod::NONE) | (_, Char('h'), Mod::CONTROL) => {
-                Self::Erase(Cursor::Relative(-1))
-            }
-            (_, Delete, Mod::NONE) | (_, Char('d'), Mod::CONTROL) => {
-                Self::Erase(Cursor::Relative(1))
-            }
-            (_, Char('w'), Mod::CONTROL) => Self::Erase(Cursor::Absolute(0)),
-            (_, Char('k'), Mod::CONTROL) => Self::Erase(Cursor::Absolute(-1)),
-            (_, Char(ch), Mod::NONE | Mod::SHIFT) => Self::Insert(ch.to_string()),
-            _ => Self::None,
+    fn try_from(event: KeyEvent) -> Result<Self, Self::Error> {
+        match event.kind {
+            KeyEventKind::Press | KeyEventKind::Repeat => Ok(Self::Key { key: event.into() }),
+            KeyEventKind::Release => Err(event),
         }
     }
 }
@@ -147,121 +119,46 @@ impl From<KeyEvent> for Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use serde_json::json;
 
     #[test]
     fn queue_preserves_submission_order_and_rejects_when_full() {
         let queue = EventQueue::new(2);
-        assert!(queue.submit(Event::Select(Action::Open)));
-        assert!(queue.submit(Event::Select(Action::Kill)));
-        assert!(!queue.submit(Event::Quit));
-        assert!(matches!(queue.poll(), Event::Select(Action::Open)));
-        assert!(queue.submit(Event::Quit));
-        assert!(matches!(queue.poll(), Event::Select(Action::Kill)));
-        assert!(matches!(queue.poll(), Event::Quit));
-    }
-
-    fn press(code: KeyCode, modifiers: KeyModifiers) -> Event {
-        Event::from(TerminalEvent::Key(KeyEvent::new(code, modifiers)))
-    }
-
-    #[test]
-    fn moves_selection_by_rows_and_cursor_by_graphemes() {
-        assert!(matches!(
-            press(KeyCode::Up, KeyModifiers::NONE),
-            Event::MoveSelection(Cursor::Relative(-1))
-        ));
-        assert!(matches!(
-            press(KeyCode::Char('n'), KeyModifiers::CONTROL),
-            Event::MoveSelection(Cursor::Relative(1))
-        ));
-        assert!(matches!(
-            press(KeyCode::Left, KeyModifiers::NONE),
-            Event::MoveCursor(Cursor::Relative(-1))
-        ));
-        assert!(matches!(
-            press(KeyCode::Home, KeyModifiers::NONE),
-            Event::MoveCursor(Cursor::Absolute(0))
-        ));
-        assert!(matches!(
-            press(KeyCode::End, KeyModifiers::NONE),
-            Event::MoveCursor(Cursor::Absolute(-1))
-        ));
+        assert!(queue.submit(Event::Control {
+            source: "search".into(),
+            value: json!({"type": "submitted", "text": "work"}),
+        }));
+        assert!(queue.submit(Event::Sessions {
+            items: vec!["work".into()]
+        }));
+        let enter = crokey::key!(enter);
+        assert!(!queue.submit(Event::Key { key: enter }));
+        assert!(matches!(queue.poll(), Event::Control { source, value }
+            if source == "search" && value == json!({"type": "submitted", "text": "work"})));
+        assert!(queue.submit(Event::Key { key: enter }));
+        assert!(matches!(queue.poll(), Event::Sessions { items } if items == ["work"]));
+        assert!(matches!(queue.poll(), Event::Key { key } if key == enter));
     }
 
     #[test]
-    fn converts_text_edits() {
-        assert!(matches!(
-            press(KeyCode::Char('É'), KeyModifiers::SHIFT),
-            Event::Insert(text) if text == "É"
-        ));
-        assert!(matches!(
-            Event::from(TerminalEvent::Paste("👩‍💻".into())),
-            Event::Insert(text) if text == "👩‍💻"
-        ));
-        assert!(matches!(
-            press(KeyCode::Backspace, KeyModifiers::NONE),
-            Event::Erase(Cursor::Relative(-1))
-        ));
-        assert!(matches!(
-            press(KeyCode::Char('k'), KeyModifiers::CONTROL),
-            Event::Erase(Cursor::Absolute(-1))
-        ));
-    }
-
-    #[test]
-    fn converts_actions_and_resize() {
-        assert!(matches!(
-            press(KeyCode::Enter, KeyModifiers::NONE),
-            Event::Select(Action::Open)
-        ));
-        assert!(matches!(
-            press(KeyCode::Char('x'), KeyModifiers::CONTROL),
-            Event::Select(Action::Kill)
-        ));
-        assert!(matches!(
-            Event::from(TerminalEvent::Resize(80, 24)),
-            Event::Resize {
-                columns: 80,
-                rows: 24
-            }
-        ));
-    }
-
-    #[test]
-    fn skips_unsupported_input_and_releases() {
-        assert!(matches!(
-            Event::from(TerminalEvent::FocusGained),
-            Event::None
-        ));
-        assert!(matches!(
-            press(KeyCode::Char('z'), KeyModifiers::CONTROL),
-            Event::None
-        ));
+    fn press_and_repeat_serialize_to_the_same_shortcut() {
+        let configured: KeyCombination = serde_json::from_value(json!("ctrl-x")).unwrap();
+        for kind in [KeyEventKind::Press, KeyEventKind::Repeat] {
+            let key = KeyEvent::new_with_kind(KeyCode::Char('x'), KeyModifiers::CONTROL, kind);
+            let event = Event::try_from(key).unwrap();
+            assert!(matches!(event, Event::Key { key: received } if received == configured));
+            assert_eq!(
+                serde_json::to_value(event).unwrap(),
+                json!({"type": "key", "key": "Ctrl-x"})
+            );
+        }
 
         let release = KeyEvent::new_with_kind(
-            KeyCode::Char('a'),
-            KeyModifiers::NONE,
-            KeyEventKind::Release,
-        );
-        assert!(matches!(
-            Event::from(TerminalEvent::Key(release)),
-            Event::None
-        ));
-    }
-
-    #[test]
-    fn repeats_navigation_but_skips_repeated_kill() {
-        let down = KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::NONE, KeyEventKind::Repeat);
-        assert!(matches!(
-            Event::from(TerminalEvent::Key(down)),
-            Event::MoveSelection(Cursor::Relative(1))
-        ));
-
-        let kill = KeyEvent::new_with_kind(
             KeyCode::Char('x'),
             KeyModifiers::CONTROL,
-            KeyEventKind::Repeat,
+            KeyEventKind::Release,
         );
-        assert!(matches!(Event::from(TerminalEvent::Key(kill)), Event::None));
+        assert!(Event::try_from(release).is_err());
     }
 }

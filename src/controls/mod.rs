@@ -1,34 +1,43 @@
 use linkme::distributed_slice;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{Error, Value};
 
 use crate::event::Event;
 
-pub mod messages;
+pub mod feed;
 pub mod picker;
 pub mod prompt;
 
 #[derive(Debug, Deserialize)]
 pub struct Config {
     pub kind: String,
+    #[serde(flatten)]
     pub config: Value,
 }
 
 pub trait ControlImpl: Serialize + DeserializeOwned + PartialEq {
     type Config: DeserializeOwned;
+    type Input: DeserializeOwned;
+    type Output: Serialize;
 
     fn new(config: Self::Config) -> Self;
-    fn update(&mut self, event: Event);
+    fn update(&mut self, input: Self::Input) -> Option<Self::Output>;
 }
 
 pub trait Control {
-    fn update(&mut self, event: Event);
+    fn update(&mut self, source: &str, input: Value) -> Result<Option<Event>, Error>;
     fn state(&self) -> Result<Value, Error>;
 }
 
 impl<T: ControlImpl> Control for T {
-    fn update(&mut self, event: Event) {
-        ControlImpl::update(self, event);
+    fn update(&mut self, source: &str, input: Value) -> Result<Option<Event>, Error> {
+        let Some(output) = ControlImpl::update(self, serde_json::from_value(input)?) else {
+            return Ok(None);
+        };
+        Ok(Some(Event::Control {
+            source: source.into(),
+            value: serde_json::to_value(output)?,
+        }))
     }
 
     fn state(&self) -> Result<Value, Error> {
@@ -64,27 +73,14 @@ impl ControlFactory {
     }
 }
 
-pub fn create_controls(configs: Vec<Config>) -> Result<Vec<Box<dyn Control>>, Error> {
-    configs
-        .into_iter()
-        .map(
-            |Config {
-                 kind: r#type,
-                 config,
-             }| {
-                let factory = CONTROLS
-                    .iter()
-                    .find(|factory| factory.name == r#type)
-                    .ok_or_else(|| {
-                        <Error as serde::de::Error>::custom(format!(
-                            "unknown control type `{type_name}`",
-                            type_name = r#type
-                        ))
-                    })?;
-                (factory.new)(config)
-            },
-        )
-        .collect()
+pub fn create_control(Config { kind, config }: Config) -> Result<Box<dyn Control>, Error> {
+    let factory = CONTROLS
+        .iter()
+        .find(|factory| factory.name == kind)
+        .ok_or_else(|| {
+            <Error as serde::de::Error>::custom(format!("unknown control type `{kind}`"))
+        })?;
+    (factory.new)(config)
 }
 
 #[distributed_slice]
@@ -96,47 +92,71 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn creates_registered_controls_in_config_order() {
-        let configs = serde_json::from_value(json!([
-            {"kind": "picker", "config": {}},
-            {"kind": "prompt", "config": {"default": "hello"}},
-            {"kind": "messages", "config": {"ttl": 3}},
-        ]))
-        .unwrap();
-        let state = serde_json::to_value(create_controls(configs).unwrap()).unwrap();
-
-        assert_eq!(state[0]["matches"], json!([]));
-        assert_eq!(state[1]["text"], "hello");
-        assert_eq!(state[2]["messages"], json!([]));
+    fn creates_control_from_inline_settings() {
+        let config = serde_json::from_value(json!({"kind": "prompt", "default": "hello"})).unwrap();
+        let control = create_control(config).unwrap();
+        assert_eq!(
+            control.state().unwrap(),
+            json!({"text": "hello", "cursor": 0})
+        );
     }
 
     #[test]
     fn reports_unknown_types_and_invalid_configs() {
-        let unknown = create_controls(vec![Config {
+        let unknown = create_control(Config {
             kind: "missing".into(),
             config: json!({}),
-        }]);
+        });
         assert!(
             matches!(unknown, Err(error) if error.to_string().contains("unknown control type `missing`"))
         );
 
-        let invalid = create_controls(vec![Config {
-            kind: "messages".into(),
+        let invalid = create_control(Config {
+            kind: "feed".into(),
             config: json!({}),
-        }]);
+        });
         assert!(matches!(invalid, Err(error) if error.to_string().contains("missing field `ttl`")));
     }
 
     #[test]
-    fn factory_adapts_prompt_config_and_state() {
+    fn controls_return_named_follow_up_events() {
         let factory = ControlFactory::of::<prompt::Prompt>("prompt");
         assert!((factory.new)(json!({"default": 1})).is_err());
 
-        let mut control = (factory.new)(json!({"default": "world"})).unwrap();
-        control.update(Event::Insert("hello ".into()));
+        let mut prompt = (factory.new)(json!({"default": "world"})).unwrap();
+        assert!(prompt.update("search", json!({"type": "insert"})).is_err());
+        let updated = prompt
+            .update("search", json!({"type": "insert", "text": "hello "}))
+            .unwrap();
+        let submitted = prompt.update("search", json!({"type": "submit"})).unwrap();
         assert_eq!(
-            serde_json::to_value(vec![control]).unwrap(),
+            serde_json::to_value(vec![prompt]).unwrap(),
             json!([{"text": "hello world", "cursor": 6}])
         );
+
+        let factory = ControlFactory::of::<picker::Picker>("picker");
+        let mut picker = (factory.new)(json!({})).unwrap();
+        assert!(picker
+            .update("sessions", json!({"type": "select", "action": "open"}))
+            .unwrap()
+            .is_none());
+        assert!(picker
+            .update("sessions", json!({"type": "items", "items": ["work"]}))
+            .unwrap()
+            .is_none());
+        assert!(picker
+            .update("sessions", json!({"type": "select", "action": "new"}))
+            .unwrap()
+            .is_none());
+        let selected = picker
+            .update("sessions", json!({"type": "select", "action": "kill"}))
+            .unwrap();
+
+        assert!(matches!(updated, Some(Event::Control { source, value })
+            if source == "search" && value == json!({"type": "updated", "text": "hello world"})));
+        assert!(matches!(submitted, Some(Event::Control { source, value })
+            if source == "search" && value == json!({"type": "submitted", "text": "hello world"})));
+        assert!(matches!(selected, Some(Event::Control { source, value })
+            if source == "sessions" && value == json!({"type": "selected", "action": "kill", "name": "work"})));
     }
 }

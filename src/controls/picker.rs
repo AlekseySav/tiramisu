@@ -1,12 +1,12 @@
 use nucleo_matcher::{
-    Matcher, Utf32Str,
     pattern::{AtomKind, CaseMatching, Normalization, Pattern},
+    Matcher, Utf32Str,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 
 use super::{ControlFactory, ControlImpl};
-use crate::event::{Action, Cursor, Event, EventQueue};
+use crate::event::{Action, Cursor};
 
 #[linkme::distributed_slice(super::CONTROLS)]
 static PICKER: ControlFactory = ControlFactory::of::<Picker>("picker");
@@ -28,8 +28,25 @@ pub struct Picker {
     selected: Option<usize>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Input {
+    Prompt { text: String },
+    Items { items: Vec<String> },
+    Move { cursor: Cursor },
+    Select { action: Action },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Output {
+    Selected { action: Action, name: String },
+}
+
 impl ControlImpl for Picker {
     type Config = Config;
+    type Input = Input;
+    type Output = Output;
 
     fn new(_: Config) -> Self {
         Self {
@@ -40,34 +57,36 @@ impl ControlImpl for Picker {
         }
     }
 
-    fn update(&mut self, event: Event) {
-        match event {
-            Event::Prompt(query) => self.query = query,
-            Event::Sessions(sessions) => self.sessions = sessions,
-            Event::MoveSelection(cursor) => {
-                self.move_selection(cursor);
-                return;
+    fn update(&mut self, input: Input) -> Option<Output> {
+        match input {
+            Input::Prompt { text: query } => {
+                self.query = query;
+                self.rank_matches();
             }
-            Event::Select(op @ (Action::Open | Action::Kill)) => {
-                self.submit_selected(op);
-                return;
+            Input::Items { items: sessions } => {
+                self.sessions = sessions;
+                self.rank_matches();
             }
-            _ => return,
+            Input::Move { cursor } => self.move_selection(cursor),
+            Input::Select {
+                action: action @ (Action::Open | Action::Kill),
+            } => {
+                if let Some(row) = self.selected.and_then(|index| self.matches.get(index)) {
+                    return Some(Output::Selected {
+                        action,
+                        name: row.name.clone(),
+                    });
+                }
+            }
+            Input::Select {
+                action: Action::New,
+            } => {}
         }
-        self.rank_matches();
+        None
     }
 }
 
 impl Picker {
-    fn submit_selected(&self, op: Action) {
-        if let Some(row) = self.selected.and_then(|index| self.matches.get(index)) {
-            EventQueue::global().submit(Event::Action {
-                op,
-                name: row.name.clone(),
-            });
-        }
-    }
-
     fn move_selection(&mut self, cursor: Cursor) {
         let Some(last) = self.matches.len().checked_sub(1) else {
             return;
@@ -130,12 +149,10 @@ mod tests {
         let mut picker = Picker::new(Config {});
         assert!(picker.matches.is_empty());
         assert!(picker.selected.is_none());
-        picker.update(Event::Sessions(vec![
-            "a-long-b".into(),
-            "ab".into(),
-            "other".into(),
-        ]));
-        picker.update(Event::Prompt("ab".into()));
+        picker.update(Input::Items {
+            items: vec!["a-long-b".into(), "ab".into(), "other".into()],
+        });
+        picker.update(Input::Prompt { text: "ab".into() });
 
         assert_eq!(picker.matches.len(), 2);
         assert_eq!(picker.matches[0].name, "ab");
@@ -146,17 +163,27 @@ mod tests {
     #[test]
     fn keeps_selection_across_snapshots_and_clears_it_on_no_match() {
         let mut picker = Picker::new(Config {});
-        picker.update(Event::Sessions(vec!["alpha".into(), "beta".into()]));
-        picker.update(Event::MoveSelection(Cursor::Absolute(-1)));
+        picker.update(Input::Items {
+            items: vec!["alpha".into(), "beta".into()],
+        });
+        picker.update(Input::Move {
+            cursor: Cursor::Absolute(-1),
+        });
         assert_eq!(picker.selected, Some(1));
 
-        picker.update(Event::Sessions(vec!["beta".into(), "alpha".into()]));
+        picker.update(Input::Items {
+            items: vec!["beta".into(), "alpha".into()],
+        });
         assert_eq!(picker.selected, Some(0));
 
-        picker.update(Event::Prompt("zzz".into()));
-        picker.update(Event::MoveSelection(Cursor::Relative(1)));
+        picker.update(Input::Prompt { text: "zzz".into() });
+        picker.update(Input::Move {
+            cursor: Cursor::Relative(1),
+        });
         assert!(picker.selected.is_none());
-        picker.update(Event::Prompt(String::new()));
+        picker.update(Input::Prompt {
+            text: String::new(),
+        });
         assert_eq!(picker.selected, Some(0));
     }
 }

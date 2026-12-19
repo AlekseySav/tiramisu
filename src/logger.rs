@@ -6,10 +6,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::event::{Event, EventQueue};
 
+#[derive(Debug, Deserialize)]
 pub struct Config {
     pub sinks: Vec<Sink>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Sink {
     /// Omit this sink while the UI controls the terminal.
     Stderr {
@@ -50,11 +53,13 @@ pub fn install(config: Config) -> Result<(), InitError> {
                 text_sink(level, fern::log_file(path)?)
             }
             Sink::Ui { level } => Dispatch::new().level(level).chain(Output::call(|record| {
-                let event = Event::Message(Message {
-                    level: record.level(),
-                    text: record.args().to_string(),
-                    time: Instant::now(),
-                });
+                let event = Event::Message {
+                    message: Message {
+                        level: record.level(),
+                        text: record.args().to_string(),
+                        time: Instant::now(),
+                    },
+                };
                 EventQueue::global().submit(event);
             })),
         };
