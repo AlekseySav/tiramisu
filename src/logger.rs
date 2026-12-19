@@ -1,78 +1,74 @@
-use std::{
-    collections::VecDeque,
-    fs::OpenOptions,
-    sync::{Arc, Mutex},
-};
+use std::{fs, io, path::PathBuf, time::Instant};
 
-use fern::Dispatch;
+use fern::{Dispatch, InitError, Output};
+use log::{Level, LevelFilter};
+use serde::{Deserialize, Serialize};
 
-use crate::{config, ui};
+use crate::event::{Event, EventQueue};
 
-/// Logger
-/// Logs are stored in file and localy, so that they can appear in popups
-pub struct Logger {
-    logs: Arc<Mutex<VecDeque<ui::Message>>>,
-    ttl: chrono::Duration,
+pub struct Config {
+    pub sinks: Vec<Sink>,
 }
 
-impl Logger {
-    /// Creates new logger
-    pub fn new(config: &config::Logger) -> std::io::Result<Self> {
-        let logger = Self {
-            logs: Arc::new(Mutex::new(VecDeque::new())),
-            ttl: config.message_ttl,
+pub enum Sink {
+    /// Omit this sink while the UI controls the terminal.
+    Stderr {
+        level: LevelFilter,
+    },
+    Ui {
+        level: LevelFilter,
+    },
+    File {
+        path: PathBuf,
+        level: LevelFilter,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Message {
+    pub level: Level,
+    pub text: String,
+    #[serde(skip, default = "Instant::now")]
+    pub time: Instant,
+}
+
+/// Installs the global logger.
+///
+/// UI messages enter the shared event queue and are dropped when it is full.
+pub fn install(config: Config) -> Result<(), InitError> {
+    let mut dispatch = Dispatch::new();
+    for sink in config.sinks {
+        let output = match sink {
+            Sink::Stderr { level } => text_sink(level, io::stderr()),
+            Sink::File { path, level } => {
+                if let Some(parent) = path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                text_sink(level, fern::log_file(path)?)
+            }
+            Sink::Ui { level } => Dispatch::new().level(level).chain(Output::call(|record| {
+                let event = Event::Message(Message {
+                    level: record.level(),
+                    text: record.args().to_string(),
+                    time: Instant::now(),
+                });
+                EventQueue::global().submit(event);
+            })),
         };
-        let sender = logger.logs.clone();
-
-        std::fs::create_dir_all(config.log_path.parent().unwrap())?;
-        Dispatch::new()
-            // log to file
-            .chain({
-                Dispatch::new()
-                    .format(|out, message, record| {
-                        out.finish(format_args!(
-                            "{} [{}] {}",
-                            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-                            record.level(),
-                            message
-                        ))
-                    })
-                    .level(config.level)
-                    .chain(
-                        OpenOptions::new()
-                            .write(true)
-                            .create(true)
-                            .append(true)
-                            .open(&config.log_path)?,
-                    )
-            })
-            // log to local queue
-            .chain({
-                Dispatch::new()
-                    .level(config.level)
-                    .format(|out, message, _| out.finish(format_args!("{}", message)))
-                    .chain(fern::Output::call(move |record| {
-                        sender.lock().unwrap().push_back(ui::Message::new(
-                            record.level(),
-                            record.args().to_string(),
-                            chrono::Local::now(),
-                        ));
-                    }))
-            })
-            .apply()
-            .unwrap();
-
-        Ok(logger)
+        dispatch = dispatch.chain(output);
     }
+    dispatch.apply()?;
+    Ok(())
+}
 
-    /// List all messages, that hasn't expired yet
-    pub fn messages(&mut self) -> Vec<ui::Message> {
-        let now = chrono::Local::now();
-        let mut logs = self.logs.lock().unwrap();
-        while logs.front().is_some_and(|m| now - m.time() >= self.ttl) {
-            logs.pop_front();
-        }
-
-        logs.iter().cloned().collect()
-    }
+fn text_sink(level: LevelFilter, output: impl Into<Output>) -> Dispatch {
+    Dispatch::new()
+        .level(level)
+        .format(|out, message, record| {
+            out.finish(format_args!("[{}] {}", record.level(), message));
+        })
+        .chain(output)
 }
