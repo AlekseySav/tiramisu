@@ -1,41 +1,39 @@
 pub mod controls;
 pub mod event;
 pub mod logger;
+pub mod render;
 pub mod router;
+pub mod utils;
 
 use std::{
     collections::{hash_map::Entry, HashMap},
-    env, fs,
-    io::{self, Write},
+    env, fs, io,
+    path::{Path, PathBuf},
 };
 
 use crossterm::{
-    cursor::{Hide, MoveTo, Show},
+    cursor::{Hide, Show},
     event::{self as terminal_event, Event as TerminalEvent, KeyCode, KeyEvent, KeyModifiers},
-    execute, queue,
-    style::Print,
-    terminal::{
-        self, Clear, ClearType, DisableLineWrap, EnableLineWrap, EnterAlternateScreen,
-        LeaveAlternateScreen,
-    },
+    execute,
+    terminal::{self, DisableLineWrap, EnableLineWrap, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    controls::{create_control, Control},
+    controls::Control,
     event::{Event, EventQueue},
-    router::{Command, Router},
+    router::{Handler, Router},
 };
 
-type Controls = HashMap<String, Box<dyn Control>>;
+type Handlers = HashMap<String, DemoHandler>;
 
 #[derive(Deserialize)]
 struct Config {
     control: Vec<NamedControl>,
     router: router::Config,
     logger: Option<logger::Config>,
+    render: Option<render::Config>,
 }
 
 #[derive(Deserialize)]
@@ -43,6 +41,43 @@ struct NamedControl {
     name: String,
     #[serde(flatten)]
     config: controls::Config,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum UiInput {
+    Quit,
+}
+
+struct Ui {
+    quit: bool,
+}
+
+impl Handler for Ui {
+    fn handle(&mut self, input: Value) -> anyhow::Result<Option<Event>> {
+        match serde_json::from_value(input)? {
+            UiInput::Quit => self.quit = true,
+        }
+        Ok(None)
+    }
+}
+
+enum DemoHandler {
+    Control(Control),
+    Ui(Ui),
+}
+
+impl Handler for DemoHandler {
+    fn handle(&mut self, input: Value) -> anyhow::Result<Option<Event>> {
+        match self {
+            Self::Control(control) => control.handle(input),
+            Self::Ui(ui) => ui.handle(input),
+        }
+    }
+}
+
+fn quitting(handlers: &Handlers) -> bool {
+    matches!(handlers.get("ui"), Some(DemoHandler::Ui(Ui { quit: true })))
 }
 
 struct Terminal;
@@ -64,68 +99,72 @@ impl Drop for Terminal {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let source = match env::args_os().nth(1) {
+    let config_path = env::args_os().nth(1).map(PathBuf::from);
+    let source = match &config_path {
         Some(path) => fs::read_to_string(path)?,
         None => include_str!("../examples/config.toml").to_owned(),
     };
     let config: Config = toml::from_str(&source)?;
+    let base_dir = config_path
+        .as_deref()
+        .and_then(Path::parent)
+        .unwrap_or(Path::new("."));
+    let renderer = render::Renderer::new(config.render, base_dir)?;
     if let Some(logger) = config.logger {
         logger::install(logger)?;
     }
-    let mut controls = HashMap::new();
+    let mut handlers = HashMap::from([("ui".into(), DemoHandler::Ui(Ui { quit: false }))]);
     for NamedControl { name, config } in config.control {
-        match controls.entry(name) {
+        let control = Control::new(name, config)?;
+        match handlers.entry(control.name().to_owned()) {
             Entry::Vacant(entry) => {
-                entry.insert(create_control(config)?);
+                entry.insert(DemoHandler::Control(control));
             }
             Entry::Occupied(entry) => {
                 return Err(
-                    io::Error::other(format!("duplicate control `{}`", entry.key())).into(),
+                    io::Error::other(format!("duplicate handler `{}`", entry.key())).into(),
                 );
             }
         }
     }
 
     let router = Router::new(config.router);
-    if router
-        .dispatch(
-            &Event::Sessions {
-                items: ["dotfiles", "notes", "project-alpha", "tiramisu", "work"]
-                    .map(str::to_owned)
-                    .to_vec(),
-            },
-            &mut controls,
-        )?
-        .is_some_and(|commands| commands.contains(&Command::Quit))
-    {
+    router.dispatch(
+        &Event::Populate {
+            items: ["dotfiles", "notes", "project-alpha", "tiramisu", "work"]
+                .map(str::to_owned)
+                .to_vec(),
+        },
+        &mut handlers,
+    )?;
+    if quitting(&handlers) {
         return Ok(());
     }
     log::info!("Using sample sessions");
 
     let _terminal = Terminal::enter()?;
-    'terminal: loop {
-        while let Some(event) = EventQueue::global().try_poll() {
-            let commands = router.dispatch(&event, &mut controls)?.unwrap_or_default();
-            if commands.contains(&Command::Quit) {
+    'terminal: while !quitting(&handlers) {
+        while let Some(event) = EventQueue::global().poll() {
+            router.dispatch(&event, &mut handlers)?;
+            if quitting(&handlers) {
                 break 'terminal;
             }
         }
-        render(&controls)?;
-        let commands = match terminal_event::read()? {
-            TerminalEvent::Key(key) => {
-                let Ok(event) = Event::try_from(key) else {
-                    continue;
-                };
-                if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
-                    break;
-                }
-                handle_key(key, &event, &router, &mut controls)?
+        let controls: HashMap<_, _> = handlers
+            .values()
+            .filter_map(|handler| match handler {
+                DemoHandler::Control(control) => Some((control.name(), control)),
+                DemoHandler::Ui(_) => None,
+            })
+            .collect();
+        renderer.draw(&controls)?;
+        if let TerminalEvent::Key(key) = terminal_event::read()?
+            && let Ok(event) = Event::try_from(key)
+        {
+            if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+                break;
             }
-            TerminalEvent::Resize(_, _) => continue,
-            _ => continue,
-        };
-        if commands.contains(&Command::Quit) {
-            break;
+            handle_key(key, &event, &router, &mut handlers)?;
         }
     }
     Ok(())
@@ -135,106 +174,20 @@ fn handle_key(
     key: KeyEvent,
     event: &Event,
     router: &Router,
-    controls: &mut Controls,
-) -> serde_json::Result<Vec<Command>> {
-    if let Some(commands) = router.dispatch(event, controls)? {
-        return Ok(commands);
+    handlers: &mut Handlers,
+) -> anyhow::Result<()> {
+    if router.dispatch(event, handlers)? {
+        return Ok(());
     }
 
     // The showcase inserts unbound text directly. Shortcut routing stays in TOML.
     if let KeyCode::Char(ch) = key.code
         && !ch.is_control()
         && (key.modifiers - KeyModifiers::SHIFT).is_empty()
-        && let Some(prompt) = controls.get_mut("prompt")
-        && let Some(output) =
-            prompt.update("prompt", json!({"type": "insert", "text": ch.to_string()}))?
+        && let Some(DemoHandler::Control(prompt)) = handlers.get_mut("prompt")
+        && let Some(output) = prompt.handle(json!({"type": "insert", "text": ch.to_string()}))?
     {
-        return Ok(router.dispatch(&output, controls)?.unwrap_or_default());
+        router.dispatch(&output, handlers)?;
     }
-    Ok(Vec::new())
-}
-
-fn render(controls: &Controls) -> Result<(), Box<dyn std::error::Error>> {
-    let prompt = control_state(controls, "prompt")?;
-    let picker = control_state(controls, "picker")?;
-    let messages = control_state(controls, "feed")?;
-    let text = prompt["text"].as_str().unwrap_or_default();
-    let cursor = prompt["cursor"].as_u64().unwrap_or_default() as usize;
-    let offset = text
-        .grapheme_indices(true)
-        .nth(cursor)
-        .map_or(text.len(), |(offset, _)| offset);
-    let results = picker["matches"].as_array().map_or(&[][..], Vec::as_slice);
-    let selected = picker["selected"].as_u64().map(|row| row as usize);
-    let (_, height) = terminal::size()?;
-    let messages = messages["messages"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
-    let message_rows = messages
-        .len()
-        .min(3)
-        .min(usize::from(height.saturating_sub(3)));
-    let visible = usize::from(height.saturating_sub(3)) - message_rows;
-    let first = selected.map_or(0, |row| row.saturating_add(1).saturating_sub(visible));
-
-    let mut stdout = io::stdout().lock();
-    queue!(
-        stdout,
-        Clear(ClearType::All),
-        MoveTo(0, 0),
-        Print("Tiramisu demo")
-    )?;
-    if height > 1 {
-        queue!(
-            stdout,
-            MoveTo(0, 1),
-            Print(format!(
-                "Search: {}│{}",
-                terminal_text(&text[..offset]),
-                terminal_text(&text[offset..])
-            ))
-        )?;
-    }
-    for (row, result) in results.iter().enumerate().skip(first).take(visible) {
-        let marker = if Some(row) == selected { ">" } else { " " };
-        let name = terminal_text(result["name"].as_str().unwrap_or_default());
-        queue!(
-            stdout,
-            MoveTo(0, (row - first) as u16 + 2),
-            Print(format!("{marker} {name}"))
-        )?;
-    }
-    let first_message_row = height.saturating_sub(1 + message_rows as u16);
-    for (row, message) in messages[messages.len() - message_rows..].iter().enumerate() {
-        let text = message["text"].as_str().unwrap_or_default();
-        let level = message["level"].as_str().unwrap_or_default();
-        queue!(
-            stdout,
-            MoveTo(0, first_message_row + row as u16),
-            Print(format!(
-                "[{}] {}",
-                terminal_text(level),
-                terminal_text(text)
-            ))
-        )?;
-    }
-    if height > 2 {
-        queue!(
-            stdout,
-            MoveTo(0, height - 1),
-            Print("Enter / Ctrl-X show selection · Esc quit")
-        )?;
-    }
-    stdout.flush()?;
     Ok(())
-}
-
-fn control_state(controls: &Controls, name: &str) -> serde_json::Result<Value> {
-    controls
-        .get(name)
-        .map_or(Ok(Value::Null), |control| control.state())
-}
-
-fn terminal_text(text: &str) -> String {
-    text.chars().filter(|ch| !ch.is_control()).collect()
 }

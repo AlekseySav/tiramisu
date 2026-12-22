@@ -1,133 +1,110 @@
+//! Configurable event dispatch and control follow-up routing.
+
+use anyhow::{Context, Result, anyhow};
+use serde::Deserialize;
+use serde_json::Value;
 use std::collections::HashMap;
 
-use serde::Deserialize;
-use serde_json::{Error, Value};
+use crate::event::Event;
 
-use crate::{controls::Control, event::Event};
-
+/// Configuration for routing events to controls and the UI.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Bindings in dispatch order.
     pub bind: Vec<Binding>,
+    /// Maximum depth for event resolve recursion
+    pub depth: usize,
 }
 
+/// A pattern and the input to deliver when it matches.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
+    /// The fields that must match the serialized event.
     #[serde(rename = "match")]
     pub pattern: Value,
+    /// The name of the handler destination.
     pub to: String,
+    /// The destination input, with optional JSON Pointer references.
     pub event: Value,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Command {
-    Quit,
+/// Receives a routed input and may emit a follow-up.
+pub trait Handler {
+    /// Apply the input and return any event it produces.
+    fn handle(&mut self, input: Value) -> Result<Option<Event>>;
 }
 
+impl Handler for Box<dyn Handler + '_> {
+    fn handle(&mut self, input: Value) -> Result<Option<Event>> {
+        self.as_mut().handle(input)
+    }
+}
+
+/// Applies configured bindings to events and their follow-ups.
 pub struct Router {
     config: Config,
 }
 
 impl Router {
+    /// Build a router from its configured bindings.
     pub fn new(config: Config) -> Self {
         Self { config }
     }
 
-    /// Resolve an event and its control outputs before the caller polls the queue again.
-    /// Returns `None` if no binding matched the event.
+    /// Route an event and its follow-ups, returning whether any binding matched.
     pub fn dispatch(
         &self,
         event: &Event,
-        controls: &mut HashMap<String, Box<dyn Control>>,
-    ) -> Result<Option<Vec<Command>>, Error> {
-        let mut commands = Vec::new();
-        let mut remaining = 256;
-        let matched = self.dispatch_event(event, controls, &mut commands, &mut remaining)?;
-        Ok(matched.then_some(commands))
+        handlers: &mut HashMap<String, impl Handler>,
+    ) -> Result<bool> {
+        self.dispatch_event(event, handlers, &mut self.config.depth.clone())
+    }
+
+    fn find(&self, event: &Value) -> Option<&Binding> {
+        for bind in self.config.bind.iter() {
+            if !crate::utils::json::is_subset(&bind.pattern, &event) {
+                continue;
+            }
+            return Some(bind);
+        }
+        None
     }
 
     fn dispatch_event(
         &self,
         event: &Event,
-        controls: &mut HashMap<String, Box<dyn Control>>,
-        commands: &mut Vec<Command>,
-        remaining: &mut usize,
-    ) -> Result<bool, Error> {
+        handlers: &mut HashMap<String, impl Handler>,
+        depth: &mut usize,
+    ) -> Result<bool> {
+        *depth = depth
+            .checked_sub(1)
+            .ok_or_else(|| anyhow!("router exceeded its binding limit for one event"))?;
+
         let context = serde_json::to_value(event)?;
-        // The UI log sink itself publishes Message events.
-        if !matches!(event, Event::Message { .. }) {
-            log::trace!("Dispatching event: {context}");
+        let bind = match self.find(&context) {
+            Some(b) => b,
+            None => return Ok(false),
+        };
+
+        let input = crate::utils::json::resolve_references(&bind.event, &context)
+            .with_context(|| format!("resolve input for handler `{}`", bind.to))?;
+
+        let handler = handlers
+            .get_mut(&bind.to)
+            .ok_or_else(|| anyhow!("unknown handler `{}`", bind.to))?;
+        if let Some(output) = handler
+            .handle(input)
+            .with_context(|| format!("handler `{}` failed", bind.to))?
+        {
+            self.dispatch_event(&output, handlers, depth)?;
         }
-        let mut matched = false;
-        for binding in &self.config.bind {
-            if !matches_value(&binding.pattern, &context) {
-                continue;
-            }
-
-            matched = true;
-            *remaining = remaining
-                .checked_sub(1)
-                .ok_or_else(|| error("router exceeded its binding limit for one event"))?;
-
-            let input = resolve(&binding.event, &context)?;
-
-            match binding.to.as_str() {
-                "ui" => commands.push(serde_json::from_value(input)?),
-                name => {
-                    let control = controls
-                        .get_mut(name)
-                        .ok_or_else(|| error(format!("unknown control `{name}`")))?;
-                    if let Some(output) = control.update(name, input)? {
-                        self.dispatch_event(&output, controls, commands, remaining)?;
-                    }
-                }
-            }
-        }
-        Ok(matched)
+        Ok(true)
     }
 }
 
-fn matches_value(pattern: &Value, value: &Value) -> bool {
-    match (pattern, value) {
-        (Value::Object(pattern), Value::Object(value)) => pattern.iter().all(|(key, expected)| {
-            value
-                .get(key)
-                .is_some_and(|actual| matches_value(expected, actual))
-        }),
-        _ => pattern == value,
-    }
-}
-
-fn resolve(input: &Value, event: &Value) -> Result<Value, Error> {
-    match input {
-        Value::Object(fields) if fields.len() == 1 && fields.contains_key("from") => {
-            let path = fields["from"]
-                .as_str()
-                .ok_or_else(|| error("route reference must be a JSON Pointer string"))?;
-            event
-                .pointer(path)
-                .cloned()
-                .ok_or_else(|| error(format!("route pointer `{path}` did not match a value")))
-        }
-        Value::Object(fields) => fields
-            .iter()
-            .map(|(key, value)| Ok((key.clone(), resolve(value, event)?)))
-            .collect::<Result<_, Error>>()
-            .map(Value::Object),
-        Value::Array(values) => values
-            .iter()
-            .map(|value| resolve(value, event))
-            .collect::<Result<_, Error>>()
-            .map(Value::Array),
-        value => Ok(value.clone()),
-    }
-}
-
-fn error(message: impl std::fmt::Display) -> Error {
-    <Error as serde::de::Error>::custom(message)
-}
+////////////////////////////////////////////////////////////////////////////////
 
 #[cfg(test)]
 mod tests {
@@ -157,33 +134,35 @@ mod tests {
             to: "prompt".into(),
             event: json!({"type": "insert", "text": "w"}),
         });
-        let mut controls = example
+        let mut controls: HashMap<_, _> = example
             .control
             .into_iter()
-            .map(|entry| (entry.name, controls::create_control(entry.config).unwrap()))
+            .map(|entry| {
+                let control = controls::Control::new(entry.name, entry.config).unwrap();
+                (control.name().to_owned(), control)
+            })
             .collect();
         let router = Router::new(example.router);
 
         router
             .dispatch(
-                &Event::Sessions {
+                &Event::Populate {
                     items: vec!["alpha".into(), "work".into()],
                 },
                 &mut controls,
             )
             .unwrap();
-        assert_eq!(
-            router
+        assert!(
+            !router
                 .dispatch(
                     &Event::Key {
                         key: crokey::key!(z)
                     },
                     &mut controls
                 )
-                .unwrap(),
-            None
+                .unwrap()
         );
-        assert_eq!(
+        assert!(
             router
                 .dispatch(
                     &Event::Key {
@@ -191,10 +170,9 @@ mod tests {
                     },
                     &mut controls
                 )
-                .unwrap(),
-            Some(vec![])
+                .unwrap()
         );
-        assert_eq!(
+        assert!(
             router
                 .dispatch(
                     &Event::Key {
@@ -202,10 +180,9 @@ mod tests {
                     },
                     &mut controls
                 )
-                .unwrap(),
-            Some(vec![])
+                .unwrap()
         );
-        assert_eq!(
+        assert!(
             router
                 .dispatch(
                     &Event::Key {
@@ -213,8 +190,7 @@ mod tests {
                     },
                     &mut controls
                 )
-                .unwrap(),
-            Some(vec![])
+                .unwrap()
         );
         assert_eq!(controls["prompt"].state().unwrap()["text"], "w");
         let messages = controls["feed"].state().unwrap();
@@ -240,43 +216,23 @@ mod tests {
     }
 
     #[test]
-    fn matches_nested_object_fields_and_requires_exact_arrays() {
-        let event = json!({"type": "control", "source": "prompt", "value": {
-            "type": "updated", "text": "work", "items": ["a", "b"]
-        }});
-        assert!(matches_value(
-            &json!({"value": {"type": "updated", "items": ["a", "b"]}}),
-            &event
-        ));
-        assert!(!matches_value(&json!({"value": {"items": ["a"]}}), &event));
-        assert!(!matches_value(&json!({"value": {"missing": null}}), &event));
-    }
-
-    #[test]
-    fn resolves_array_indices_and_escaped_keys() {
-        let event = json!({"a/b": [{"~name": "work"}]});
-        assert_eq!(
-            resolve(&json!({"from": "/a~1b/0/~0name"}), &event).unwrap(),
-            "work"
-        );
-        assert!(resolve(&json!({"from": "/a~1b/1"}), &event).is_err());
-    }
-
-    #[test]
     fn stops_recursive_binding_cycles() {
-        let config = serde_json::from_value(json!({"bind": [{
+        let config = serde_json::from_value(json!({"depth": 256, "bind": [{
             "match": {"type": "control", "source": "prompt", "value": {"type": "submitted"}},
             "to": "prompt",
             "event": {"type": "submit"}
         }]}))
         .unwrap();
         let router = Router::new(config);
-        let prompt = controls::create_control(controls::Config {
-            kind: "prompt".into(),
-            config: json!({"default": ""}),
-        })
+        let prompt = controls::Control::new(
+            "prompt",
+            controls::Config {
+                kind: "prompt".into(),
+                config: json!({"default": ""}),
+            },
+        )
         .unwrap();
-        let mut controls = HashMap::from([("prompt".into(), prompt)]);
+        let mut controls = HashMap::from([(prompt.name().to_owned(), prompt)]);
 
         let error = router
             .dispatch(

@@ -4,13 +4,17 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+anyhow = "1"
 crokey = "1.5.1"
-crossterm = "0.29"
+crossterm = { version = "0.29", features = ["serde"] }
 fern = "0.7.1"
+humantime-serde = "1"
 linkme = "0.3.40"
 log = { version = "0.4", features = ["serde"] }
+minijinja = { version = "2", features = ["loader"] }
 nucleo-matcher = "0.3.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.9"
 unicode-segmentation = "1.13.3"
+unicode-width = "0.2"

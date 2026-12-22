@@ -7,36 +7,42 @@ use std::{
 use super::{ControlFactory, ControlImpl};
 use crate::logger::Message;
 
-#[linkme::distributed_slice(super::CONTROLS)]
-static FEED: ControlFactory = ControlFactory::of::<Feed>("feed");
-
+/// Settings for the transient message feed.
 #[derive(Debug, Deserialize)]
 pub struct Config {
-    /// Time to keep a message, in seconds.
-    pub ttl: u64,
+    /// Time to keep a message, as a duration string.
+    #[serde(with = "humantime_serde")]
+    pub ttl: Duration,
 }
 
+/// A FIFO of messages that expire after a configured duration.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Feed {
     ttl: Duration,
     messages: VecDeque<Message>,
 }
 
+/// Inputs that append messages or check for expiration.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Input {
-    Message { message: Message },
+    /// Append a message and remove expired entries.
+    Message {
+        /// The message to append.
+        message: Message,
+    },
+    /// Remove expired entries.
     Tick,
 }
 
 impl ControlImpl for Feed {
     type Config = Config;
     type Input = Input;
-    type Output = serde_json::Value;
+    type Output = ();
 
     fn new(config: Config) -> Self {
         Self {
-            ttl: Duration::from_secs(config.ttl),
+            ttl: config.ttl,
             messages: VecDeque::new(),
         }
     }
@@ -52,9 +58,14 @@ impl ControlImpl for Feed {
     }
 }
 
+#[linkme::distributed_slice(super::CONTROLS)]
+static FEED: ControlFactory = ControlFactory::of::<Feed>("feed");
+////////////////////////////////////////////////////////////////////////////////
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn message(text: &str, time: Instant) -> Message {
         Message {
@@ -65,8 +76,18 @@ mod tests {
     }
 
     #[test]
+    fn parses_human_duration_strings() {
+        let config: Config = serde_json::from_value(json!({"ttl": "1s 250ms"})).unwrap();
+        assert_eq!(config.ttl, Duration::from_millis(1250));
+        assert!(serde_json::from_value::<Config>(json!({"ttl": 5})).is_err());
+        assert!(serde_json::from_value::<Config>(json!({"ttl": "later"})).is_err());
+    }
+
+    #[test]
     fn retains_fifo_order_and_expires_messages_on_other_events() {
-        let mut messages = Feed::new(Config { ttl: 5 });
+        let mut messages = Feed::new(Config {
+            ttl: Duration::from_secs(5),
+        });
         let now = Instant::now();
         messages.update(Input::Message {
             message: message("first", now),

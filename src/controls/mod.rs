@@ -1,21 +1,62 @@
+//! Each control implements the private, typed `ControlImpl` trait and registers a factory with `linkme`.
+//! `Control::new` looks up the configured kind and wraps it as a named `Control` for event routing and rendering.
+
 use linkme::distributed_slice;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{Error, Value};
 
-use crate::event::Event;
+use crate::{event::Event, router::Handler};
 
 pub mod feed;
 pub mod picker;
 pub mod prompt;
 
+/// A control kind and its inline settings.
 #[derive(Debug, Deserialize)]
 pub struct Config {
+    /// Registered control kind.
     pub kind: String,
+    /// Settings decoded by the selected control factory.
     #[serde(flatten)]
     pub config: Value,
 }
 
-pub trait ControlImpl: Serialize + DeserializeOwned + PartialEq {
+/// A named control instance with type-erased state.
+pub struct Control {
+    name: String,
+    inner: Box<dyn ControlAdapter>,
+}
+
+impl Control {
+    /// Create a named instance of the control kind specified in the config.
+    pub fn new(name: impl Into<String>, Config { kind, config }: Config) -> anyhow::Result<Self> {
+        let factory = CONTROLS
+            .iter()
+            .find(|factory| factory.name == kind)
+            .ok_or_else(|| anyhow::anyhow!("unknown control type `{kind}`"))?;
+        Ok(Self {
+            name: name.into(),
+            inner: (factory.new)(config)?,
+        })
+    }
+
+    /// Return the configured instance name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Apply a routed input and return any serialized output.
+    pub fn update(&mut self, input: Value) -> Result<Option<Value>, Error> {
+        self.inner.update(input)
+    }
+
+    /// Serialize the current state for rendering.
+    pub fn state(&self) -> Result<Value, Error> {
+        self.inner.state()
+    }
+}
+
+trait ControlImpl: Serialize + DeserializeOwned + PartialEq {
     type Config: DeserializeOwned;
     type Input: DeserializeOwned;
     type Output: Serialize;
@@ -24,20 +65,16 @@ pub trait ControlImpl: Serialize + DeserializeOwned + PartialEq {
     fn update(&mut self, input: Self::Input) -> Option<Self::Output>;
 }
 
-pub trait Control {
-    fn update(&mut self, source: &str, input: Value) -> Result<Option<Event>, Error>;
+trait ControlAdapter {
+    fn update(&mut self, input: Value) -> Result<Option<Value>, Error>;
     fn state(&self) -> Result<Value, Error>;
 }
 
-impl<T: ControlImpl> Control for T {
-    fn update(&mut self, source: &str, input: Value) -> Result<Option<Event>, Error> {
-        let Some(output) = ControlImpl::update(self, serde_json::from_value(input)?) else {
-            return Ok(None);
-        };
-        Ok(Some(Event::Control {
-            source: source.into(),
-            value: serde_json::to_value(output)?,
-        }))
+impl<T: ControlImpl> ControlAdapter for T {
+    fn update(&mut self, input: Value) -> Result<Option<Value>, Error> {
+        ControlImpl::update(self, serde_json::from_value(input)?)
+            .map(serde_json::to_value)
+            .transpose()
     }
 
     fn state(&self) -> Result<Value, Error> {
@@ -45,7 +82,7 @@ impl<T: ControlImpl> Control for T {
     }
 }
 
-impl Serialize for dyn Control + '_ {
+impl Serialize for Control {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
@@ -56,13 +93,22 @@ impl Serialize for dyn Control + '_ {
     }
 }
 
-pub struct ControlFactory {
-    pub name: &'static str,
-    pub new: fn(Value) -> Result<Box<dyn Control>, Error>,
+impl Handler for Control {
+    fn handle(&mut self, input: Value) -> anyhow::Result<Option<Event>> {
+        Ok(self.update(input)?.map(|value| Event::Control {
+            source: self.name().to_owned(),
+            value,
+        }))
+    }
+}
+
+struct ControlFactory {
+    name: &'static str,
+    new: fn(Value) -> Result<Box<dyn ControlAdapter>, Error>,
 }
 
 impl ControlFactory {
-    pub const fn of<T: ControlImpl + 'static>(name: &'static str) -> Self {
+    const fn of<T: ControlImpl + 'static>(name: &'static str) -> Self {
         Self {
             name,
             new: |config| {
@@ -73,18 +119,11 @@ impl ControlFactory {
     }
 }
 
-pub fn create_control(Config { kind, config }: Config) -> Result<Box<dyn Control>, Error> {
-    let factory = CONTROLS
-        .iter()
-        .find(|factory| factory.name == kind)
-        .ok_or_else(|| {
-            <Error as serde::de::Error>::custom(format!("unknown control type `{kind}`"))
-        })?;
-    (factory.new)(config)
-}
-
+/// Factories registered by the control modules.
 #[distributed_slice]
-pub(crate) static CONTROLS: [ControlFactory];
+static CONTROLS: [ControlFactory];
+
+////////////////////////////////////////////////////////////////////////////////
 
 #[cfg(test)]
 mod tests {
@@ -94,7 +133,7 @@ mod tests {
     #[test]
     fn creates_control_from_inline_settings() {
         let config = serde_json::from_value(json!({"kind": "prompt", "default": "hello"})).unwrap();
-        let control = create_control(config).unwrap();
+        let control = Control::new("search", config).unwrap();
         assert_eq!(
             control.state().unwrap(),
             json!({"text": "hello", "cursor": 0})
@@ -103,60 +142,80 @@ mod tests {
 
     #[test]
     fn reports_unknown_types_and_invalid_configs() {
-        let unknown = create_control(Config {
-            kind: "missing".into(),
-            config: json!({}),
-        });
+        let unknown = Control::new(
+            "unknown",
+            Config {
+                kind: "missing".into(),
+                config: json!({}),
+            },
+        );
         assert!(
             matches!(unknown, Err(error) if error.to_string().contains("unknown control type `missing`"))
         );
 
-        let invalid = create_control(Config {
-            kind: "feed".into(),
-            config: json!({}),
-        });
+        let invalid = Control::new(
+            "feed",
+            Config {
+                kind: "feed".into(),
+                config: json!({}),
+            },
+        );
         assert!(matches!(invalid, Err(error) if error.to_string().contains("missing field `ttl`")));
     }
 
     #[test]
-    fn controls_return_named_follow_up_events() {
+    fn controls_return_serialized_outputs() {
         let factory = ControlFactory::of::<prompt::Prompt>("prompt");
         assert!((factory.new)(json!({"default": 1})).is_err());
 
-        let mut prompt = (factory.new)(json!({"default": "world"})).unwrap();
-        assert!(prompt.update("search", json!({"type": "insert"})).is_err());
+        let mut prompt = Control::new(
+            "search",
+            Config {
+                kind: "prompt".into(),
+                config: json!({"default": "world"}),
+            },
+        )
+        .unwrap();
+        assert!(prompt.update(json!({"type": "insert"})).is_err());
         let updated = prompt
-            .update("search", json!({"type": "insert", "text": "hello "}))
+            .update(json!({"type": "insert", "text": "hello "}))
             .unwrap();
-        let submitted = prompt.update("search", json!({"type": "submit"})).unwrap();
+        let submitted = prompt.update(json!({"type": "submit"})).unwrap();
+        assert!(matches!(prompt.handle(json!({"type": "submit"})).unwrap(),
+            Some(Event::Control { source, value })
+                if source == "search" && value == json!({"type": "submitted", "text": "hello world"})));
         assert_eq!(
             serde_json::to_value(vec![prompt]).unwrap(),
             json!([{"text": "hello world", "cursor": 6}])
         );
 
-        let factory = ControlFactory::of::<picker::Picker>("picker");
-        let mut picker = (factory.new)(json!({})).unwrap();
+        let mut picker = Control::new(
+            "results",
+            Config {
+                kind: "picker".into(),
+                config: json!({}),
+            },
+        )
+        .unwrap();
+        assert!(picker.update(json!({"type": "select"})).unwrap().is_none());
         assert!(picker
-            .update("sessions", json!({"type": "select", "action": "open"}))
+            .update(json!({"type": "items", "items": ["work"]}))
             .unwrap()
             .is_none());
-        assert!(picker
-            .update("sessions", json!({"type": "items", "items": ["work"]}))
-            .unwrap()
-            .is_none());
-        assert!(picker
-            .update("sessions", json!({"type": "select", "action": "new"}))
-            .unwrap()
-            .is_none());
-        let selected = picker
-            .update("sessions", json!({"type": "select", "action": "kill"}))
-            .unwrap();
+        assert!(picker.update(json!({"type": "new"})).is_err());
+        let selected = picker.update(json!({"type": "kill"})).unwrap();
 
-        assert!(matches!(updated, Some(Event::Control { source, value })
-            if source == "search" && value == json!({"type": "updated", "text": "hello world"})));
-        assert!(matches!(submitted, Some(Event::Control { source, value })
-            if source == "search" && value == json!({"type": "submitted", "text": "hello world"})));
-        assert!(matches!(selected, Some(Event::Control { source, value })
-            if source == "sessions" && value == json!({"type": "selected", "action": "kill", "name": "work"})));
+        assert_eq!(
+            updated,
+            Some(json!({"type": "updated", "text": "hello world"}))
+        );
+        assert_eq!(
+            submitted,
+            Some(json!({"type": "submitted", "text": "hello world"}))
+        );
+        assert_eq!(
+            selected,
+            Some(json!({"type": "selected", "action": "kill", "name": "work"}))
+        );
     }
 }

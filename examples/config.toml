@@ -1,5 +1,6 @@
-[logger]
-sinks = [{ kind = "ui", level = "trace" }]
+[[logger.sink]]
+  kind = "ui"
+  level = "trace"
 
 [[control]]
   name = "prompt"
@@ -13,9 +14,11 @@ sinks = [{ kind = "ui", level = "trace" }]
 [[control]]
   name = "feed"
   kind = "feed"
-  ttl = 5
+  ttl = "5s"
 
 [router]
+depth = 256
+
 bind = [
   # Shortcuts
   { match = { type = "key", key = "Up" }, to = "picker", event = { type = "move", cursor = { relative = -1 } } },
@@ -23,13 +26,13 @@ bind = [
   { match = { type = "key", key = "Left" }, to = "prompt", event = { type = "move", cursor = { relative = -1 } } },
   { match = { type = "key", key = "Right" }, to = "prompt", event = { type = "move", cursor = { relative = 1 } } },
   { match = { type = "key", key = "Backspace" }, to = "prompt", event = { type = "erase", cursor = { relative = -1 } } },
-  { match = { type = "key", key = "Enter" }, to = "picker", event = { type = "select", action = "open" } },
-  { match = { type = "key", key = "Ctrl-x" }, to = "picker", event = { type = "select", action = "kill" } },
+  { match = { type = "key", key = "Enter" }, to = "picker", event = { type = "select" } },
+  { match = { type = "key", key = "Ctrl-x" }, to = "picker", event = { type = "kill" } },
   { match = { type = "key", key = "Esc" }, to = "ui", event = { type = "quit" } },
 
   # Control outputs and background updates
   { match = { type = "control", source = "prompt", value = { type = "updated" } }, to = "picker", event = { type = "prompt", text = { from = "/value/text" } } },
-  { match = { type = "sessions" }, to = "picker", event = { type = "items", items = { from = "/items" } } },
+  { match = { type = "populate" }, to = "picker", event = { type = "items", items = { from = "/items" } } },
   { match = { type = "message" }, to = "feed", event = { type = "message", message = { from = "/message" } } },
   { match = { type = "control", source = "picker", value = { type = "selected", action = "open" } }, to = "feed", event = { type = "message", message = { level = "info", text = { from = "/value/name" } } } },
   { match = { type = "control", source = "picker", value = { type = "selected", action = "kill" } }, to = "feed", event = { type = "message", message = { level = "warn", text = { from = "/value/name" } } } },

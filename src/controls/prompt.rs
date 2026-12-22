@@ -1,37 +1,61 @@
+use std::ops::Range;
+
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{ControlFactory, ControlImpl};
 use crate::event::Cursor;
 
-#[linkme::distributed_slice(super::CONTROLS)]
-static PICKER: ControlFactory = ControlFactory::of::<Prompt>("prompt");
-
+/// Editable text with a grapheme-based cursor.
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
 pub struct Prompt {
     text: String,
     cursor: usize,
 }
 
+/// Settings that supply the prompt's initial text.
 #[derive(Deserialize, Debug)]
 pub struct Config {
     default: String,
 }
 
+/// Editing and submission inputs for the prompt.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Input {
-    Insert { text: String },
-    Move { cursor: Cursor },
-    Erase { cursor: Cursor },
+    /// Insert text at the cursor.
+    Insert {
+        /// The text to insert.
+        text: String,
+    },
+    /// Move the cursor without editing.
+    Move {
+        /// The target position or relative movement.
+        cursor: Cursor,
+    },
+    /// Erase the text between the cursor and the target.
+    Erase {
+        /// The other end of the range to erase.
+        cursor: Cursor,
+    },
+    /// Emit the current text as a submission.
     Submit,
 }
 
+/// Text emitted after an edit or submission.
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Output {
-    Updated { text: String },
-    Submitted { text: String },
+    /// The prompt text changed.
+    Updated {
+        /// The full text after editing.
+        text: String,
+    },
+    /// The current text was submitted.
+    Submitted {
+        /// The full submitted text.
+        text: String,
+    },
 }
 
 impl ControlImpl for Prompt {
@@ -49,42 +73,45 @@ impl ControlImpl for Prompt {
     fn update(&mut self, input: Input) -> Option<Output> {
         match input {
             Input::Insert { text } => {
-                if text.is_empty() {
-                    return None;
-                }
                 let offset = self.byte_offset(self.cursor);
-                self.text.insert_str(offset, &text);
-                self.set_cursor_at_byte(offset + text.len());
+                self.edit(offset..offset, &text)
             }
             Input::Move { cursor } => {
-                self.cursor = self.cursor(cursor);
-                return None;
+                self.cursor = self.resolve_cursor(cursor);
+                None
             }
             Input::Erase { cursor } => {
-                let cursor = self.cursor(cursor);
-                let (a, b) = (cursor.min(self.cursor), cursor.max(self.cursor));
-                let start = self.byte_offset(a);
-                let end = self.byte_offset(b);
-                if start == end {
-                    return None;
-                }
-                self.text.replace_range(start..end, "");
-                self.set_cursor_at_byte(start);
+                let from = self.byte_offset(self.cursor);
+                let to = self.byte_offset(self.resolve_cursor(cursor));
+                self.edit(from.min(to)..from.max(to), "")
             }
-            Input::Submit => {
-                return Some(Output::Submitted {
-                    text: self.text.clone(),
-                });
-            }
+            Input::Submit => Some(Output::Submitted {
+                text: self.text.clone(),
+            }),
         }
-        Some(Output::Updated {
-            text: self.text.clone(),
-        })
     }
 }
 
 impl Prompt {
-    fn cursor(&self, cursor: Cursor) -> usize {
+    fn edit(&mut self, range: Range<usize>, text: &str) -> Option<Output> {
+        if range.is_empty() && text.is_empty() {
+            return None;
+        }
+
+        let end = range.start + text.len();
+        self.text.replace_range(range, text);
+        // An edit can join graphemes across the edit boundary.
+        self.cursor = self
+            .text
+            .grapheme_indices(true)
+            .take_while(|&(start, _)| start < end)
+            .count();
+        Some(Output::Updated {
+            text: self.text.clone(),
+        })
+    }
+
+    fn resolve_cursor(&self, cursor: Cursor) -> usize {
         let end = self.text.graphemes(true).count();
         match cursor {
             Cursor::Relative(offset) => self.cursor.saturating_add_signed(offset).min(end),
@@ -101,16 +128,11 @@ impl Prompt {
             .nth(cursor)
             .map_or(self.text.len(), |(offset, _)| offset)
     }
-
-    fn set_cursor_at_byte(&mut self, offset: usize) {
-        // An edit can join graphemes across the edit boundary.
-        self.cursor = self
-            .text
-            .grapheme_indices(true)
-            .take_while(|&(start, _)| start < offset)
-            .count();
-    }
 }
+
+#[linkme::distributed_slice(super::CONTROLS)]
+static PROMPT: ControlFactory = ControlFactory::of::<Prompt>("prompt");
+////////////////////////////////////////////////////////////////////////////////
 
 #[cfg(test)]
 mod tests {
@@ -121,16 +143,25 @@ mod tests {
         let mut prompt = Prompt::new(Config {
             default: String::new(),
         });
-        prompt.update(Input::Move {
-            cursor: Cursor::Relative(1),
-        });
-        prompt.update(Input::Erase {
-            cursor: Cursor::Relative(-1),
-        });
+        assert!(prompt
+            .update(Input::Move {
+                cursor: Cursor::Relative(1),
+            })
+            .is_none());
+        assert!(prompt
+            .update(Input::Erase {
+                cursor: Cursor::Relative(-1),
+            })
+            .is_none());
+        assert!(prompt
+            .update(Input::Insert {
+                text: String::new()
+            })
+            .is_none());
         assert_eq!(prompt.cursor, 0);
 
         prompt.update(Input::Insert {
-            text: "👩‍💻".into(),
+            text: "👩‍💻".into()
         });
         assert_eq!(prompt.cursor, 1);
         prompt.update(Input::Insert { text: "!".into() });
@@ -158,30 +189,17 @@ mod tests {
         let mut prompt = Prompt::new(Config {
             default: "e\u{301}👩‍💻x".into(),
         });
-        prompt.update(Input::Move {
-            cursor: Cursor::Absolute(-1),
-        });
-        assert_eq!(prompt.cursor, 3);
-        prompt.update(Input::Move {
-            cursor: Cursor::Absolute(-2),
-        });
-        assert_eq!(prompt.cursor, 2);
-        prompt.update(Input::Move {
-            cursor: Cursor::Absolute(isize::MIN),
-        });
-        assert_eq!(prompt.cursor, 0);
-        prompt.update(Input::Move {
-            cursor: Cursor::Absolute(isize::MAX),
-        });
-        assert_eq!(prompt.cursor, 3);
-        prompt.update(Input::Move {
-            cursor: Cursor::Relative(-1),
-        });
-        assert_eq!(prompt.cursor, 2);
-        prompt.update(Input::Move {
-            cursor: Cursor::Relative(isize::MIN),
-        });
-        assert_eq!(prompt.cursor, 0);
+        for (cursor, expected) in [
+            (Cursor::Absolute(-1), 3),
+            (Cursor::Absolute(-2), 2),
+            (Cursor::Absolute(isize::MIN), 0),
+            (Cursor::Absolute(isize::MAX), 3),
+            (Cursor::Relative(-1), 2),
+            (Cursor::Relative(isize::MIN), 0),
+        ] {
+            prompt.update(Input::Move { cursor });
+            assert_eq!(prompt.cursor, expected, "{cursor:?}");
+        }
     }
 
     #[test]
