@@ -1,0 +1,57 @@
+{% macro prompt(width, height) -%}
+  {% set items = context.picker.items | length | string %}
+  {% set matches = context.picker.matches | length | string %}
+  {% set trail = width - 11 - context.prompt.text | length - matches | length - items | length %}
+
+  {{- "> " | fg("blue") | bold() }}
+  {{- context.prompt.text }}
+  {{- "  < " | fg("blue") | bold() }}
+  {{- matches | fg("yellow") }}
+  {{- "/" | fg("yellow") }}
+  {{- items | fg("yellow") }}
+  {{- "  " }}
+  {%- if trail > 0 %}
+    {{- ("─" * trail) | fg("dark_grey") }}
+  {%- endif %}
+{%- endmacro -%}
+
+{% macro item(match) -%}
+  {%- for c in match.name %}
+    {%- if loop.index0 in match.indices %}
+      {{- c | fg("green") }}
+	{%- else %}
+      {{- c }}
+    {%- endif %}
+  {%- endfor %}
+{%- endmacro -%}
+
+{% macro picker(width, height) -%}
+  {% set first = [(context.picker.selected or 0) + 1 - height, 0] | max %}
+  {% set end = [first + height, context.picker.matches | length] | min %}
+  {% for index in range(end - 1, first - 1, -1) -%}
+    {% set item = item(context.picker.matches[index]) %}
+	{%- if index == context.picker.selected %}
+		{{- "▌ " | fg("magenta") ~ item | bold() | italic() }}
+	{%- else %}
+		{{- "▎ " | fg("dark_grey") ~ item }}
+	{%- endif %}
+	{{- "\n" if not loop.last else "" }}
+  {%- endfor %}
+{%- endmacro -%}
+
+{% macro feed(width, height) -%}
+  {% set messages = context.feed.messages | default([]) %}
+  {% for message in messages[[(messages | length) - height, 0] | max:] -%}
+	{% if message.level == "ERROR" %}
+	  {% set color = "red" %}
+	{% elif message.level == "WARN" %}
+	  {% set color = "yellow" %}
+	{% elif message.level == "INFO" %}
+	  {% set color = "cyan" %}
+	{% else %}
+	  {% set color = "dark_grey" %}
+	{% endif %}
+    {{- ("[" ~ message.level ~ "]") | fg(color) }} {{ message.text }}{{ "\n" if not loop.last else "" }}
+	{{- "\n" if not loop.last else "" }}
+  {%- endfor %}
+{%- endmacro -%}

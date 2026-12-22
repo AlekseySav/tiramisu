@@ -6,19 +6,17 @@ pub mod router;
 pub mod utils;
 
 use std::{
-    collections::{hash_map::Entry, HashMap},
+    collections::{HashMap, hash_map::Entry},
     env, fs, io,
-    path::{Path, PathBuf},
 };
 
 use crossterm::{
-    cursor::{Hide, Show},
     event::{self as terminal_event, Event as TerminalEvent, KeyCode, KeyEvent, KeyModifiers},
     execute,
-    terminal::{self, DisableLineWrap, EnableLineWrap, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::{
     controls::Control,
@@ -28,12 +26,22 @@ use crate::{
 
 type Handlers = HashMap<String, DemoHandler>;
 
+const DEMO_TEMPLATE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/template.jinja");
+
 #[derive(Deserialize)]
 struct Config {
     control: Vec<NamedControl>,
     router: router::Config,
     logger: Option<logger::Config>,
-    render: Option<render::Config>,
+    render: DemoRenderConfig,
+}
+
+#[derive(Deserialize)]
+struct DemoRenderConfig {
+    grid: render::grid::Config,
+    cursor: Option<(String, String)>,
+    #[serde(rename = "widget")]
+    widgets: Vec<render::Widget>,
 }
 
 #[derive(Deserialize)]
@@ -86,30 +94,30 @@ impl Terminal {
     fn enter() -> io::Result<Self> {
         terminal::enable_raw_mode()?;
         let terminal = Self;
-        execute!(io::stdout(), EnterAlternateScreen, DisableLineWrap, Hide)?;
+        execute!(io::stdout(), EnterAlternateScreen)?;
         Ok(terminal)
     }
 }
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let _ = execute!(io::stdout(), Show, EnableLineWrap, LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
         let _ = terminal::disable_raw_mode();
     }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config_path = env::args_os().nth(1).map(PathBuf::from);
-    let source = match &config_path {
+    let source = match env::args_os().nth(1) {
         Some(path) => fs::read_to_string(path)?,
         None => include_str!("../examples/config.toml").to_owned(),
     };
     let config: Config = toml::from_str(&source)?;
-    let base_dir = config_path
-        .as_deref()
-        .and_then(Path::parent)
-        .unwrap_or(Path::new("."));
-    let renderer = render::Renderer::new(config.render, base_dir)?;
+    let renderer = render::Renderer::new(render::Config {
+        template: fs::read_to_string(DEMO_TEMPLATE)?,
+        grid: config.render.grid,
+        cursor: config.render.cursor,
+        widgets: config.render.widgets,
+    })?;
     if let Some(logger) = config.logger {
         logger::install(logger)?;
     }
@@ -150,14 +158,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 break 'terminal;
             }
         }
-        let controls: HashMap<_, _> = handlers
+        let context: HashMap<_, _> = handlers
             .values()
             .filter_map(|handler| match handler {
                 DemoHandler::Control(control) => Some((control.name(), control)),
                 DemoHandler::Ui(_) => None,
             })
             .collect();
-        renderer.draw(&controls)?;
+        renderer.render(minijinja::context!(context))?;
         if let TerminalEvent::Key(key) = terminal_event::read()?
             && let Ok(event) = Event::try_from(key)
         {
@@ -190,4 +198,61 @@ fn handle_key(
         router.dispatch(&output, handlers)?;
     }
     Ok(())
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use minijinja::context;
+    use render::{engine, grid, screen::Align};
+
+    #[test]
+    fn bundled_config_renders_widget_macros() {
+        let example: Config = toml::from_str(include_str!("../examples/config.toml")).unwrap();
+        let engine = engine::Engine::new(engine::Config {
+            template: fs::read_to_string(DEMO_TEMPLATE).unwrap(),
+        })
+        .unwrap();
+        let context = context!(context => context!(
+            prompt => context!(text => "work", cursor => 3),
+            feed => context!(messages => [context!(level => "INFO", text => "Session ready")]),
+            picker => context!(
+                matches => [context!(name => "alpha"), context!(name => "work")],
+                items => ["alpha", "work"],
+                selected => 1,
+            ),
+        ));
+        let (x, y) = example.render.cursor.unwrap();
+        let cursor_context = context! { height => 8, ..context.clone() };
+        assert_eq!(
+            engine.eval(&x, &cursor_context).unwrap(),
+            minijinja::Value::from(5)
+        );
+        assert_eq!(
+            engine.eval(&y, &cursor_context).unwrap(),
+            minijinja::Value::from(7)
+        );
+        let layout = grid::Grid::new(example.render.grid).with(80, 8);
+        for widget in &example.render.widgets {
+            let area = layout.area(widget.x, widget.y).unwrap();
+            let source = engine
+                .render(&widget.name, &context, area.width, area.height)
+                .unwrap();
+            if widget.name == "prompt" {
+                assert!(source.contains("work"));
+            } else if widget.name == "picker" {
+                assert_eq!(widget.align, Align::Bottom);
+                assert_eq!(source.lines().count(), 2);
+                assert!(source.lines().last().unwrap().ends_with("alpha"));
+                let selected = source.lines().next().unwrap();
+                assert!(selected.contains("▌ "));
+                assert!(selected.contains("work"));
+            } else if widget.name == "feed" {
+                assert_eq!(widget.align, Align::Bottom);
+                assert!(source.contains("Session ready"));
+            }
+        }
+    }
 }
